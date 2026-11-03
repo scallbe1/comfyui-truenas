@@ -9,6 +9,11 @@ on:
       - .github/workflows/build-image.yml
 
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional release tag to publish, e.g. v1.1 (leaves latest updated too)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
           tags: |
             type=raw,value=latest
             type=sha,prefix=
+            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
 
       - name: Build and publish image
         uses: docker/build-push-action@v6
