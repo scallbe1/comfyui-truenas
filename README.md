@@ -116,13 +116,13 @@ services:
       - HF_HUB_CACHE=/opt/huggingface/hub
       - HF_HUB_DOWNLOAD_TIMEOUT=600
 
-    image: ghcr.io/scallbe1/comfyui-truenas:latest
+    image: ghcr.io/scallbe1/comfyui-truenas:fc1b2d7
 
     ports:
       - "8188:8188"
 
     privileged: true
-    pull_policy: always
+    pull_policy: missing
 
     volumes:
       - /mnt/pool1/comfyui-models:/app/ComfyUI/models
@@ -139,9 +139,27 @@ After deployment, open `http://<truenas-ip>:8188`.
 
 ## Updating the Container
 
-`pull_policy: always` means recreating the application pulls the current
-`latest` image; models, custom nodes, input/output, user configuration, and
-the Hugging Face cache persist on the datasets across replacement.
+The deployment pins an **immutable image tag** and uses
+`pull_policy: missing`, so a boot never depends on reaching ghcr.io:
+
+- Every CI build pushes `latest` **and** an immutable tag equal to the
+  7-character commit SHA (e.g. `fc1b2d7`). Optionally, a
+  `workflow_dispatch` run with the `version` input set also publishes a
+  readable release tag (e.g. `v1.1`).
+- The TrueNAS custom app references the immutable tag. With
+  `pull_policy: missing`, docker pulls only when that exact tag is absent
+  locally, so the one-time adoption pull happens right when you bump the
+  tag — not at an arbitrary boot where DNS or the registry may be
+  unreachable.
+
+**To adopt a new build:** change the image line in the custom app's YAML
+from the old tag to the new one (`latest` → `fc1b2d7`, `fc1b2d7` → `v1.2`,
+...) and save/restart the application. ComfyUI then pulls that tag once and
+runs it. Models, custom nodes, input/output, user configuration, and the
+Hugging Face cache persist on the datasets across replacement.
+
+Do not point the app at `latest` again: with `pull_policy: missing` a
+reused `latest` tag would silently keep running the old image.
 
 The build records the exact ComfyUI Git commit in
 `/opt/comfyui-git-commit.txt`. Verify the running version with:
