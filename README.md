@@ -8,7 +8,7 @@ face/segmentation support those workflows use.
 
 ## Included Platform
 
-- ComfyUI v0.39.0 with the integrated ComfyUI Manager
+- ComfyUI v0.45.0 with the integrated ComfyUI Manager
 - Python 3.12 on Ubuntu 24.04, CUDA 13.0.3 with cuDNN
 - PyTorch 2.13.0, Torchvision 0.28.0, Torchaudio 2.11.0 (CUDA 13 builds)
 - SageAttention 2.2.0 for SM 8.6
@@ -116,7 +116,7 @@ services:
       - HF_HUB_CACHE=/opt/huggingface/hub
       - HF_HUB_DOWNLOAD_TIMEOUT=600
 
-    image: ghcr.io/scallbe1/comfyui-truenas:fc1b2d7
+    image: ghcr.io/scallbe1/comfyui-truenas:ecefe1e
 
     ports:
       - "8188:8188"
