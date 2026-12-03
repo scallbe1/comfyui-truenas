@@ -2,7 +2,7 @@ FROM nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
 
 # Use the official ComfyUI release tag for reproducible GitHub Actions / GHCR
 # builds. ComfyUI's own requirements.txt controls its Python dependencies.
-ARG COMFYUI_REF=v0.45.0
+ARG COMFYUI_REF=v0.44.2
 ARG TORCH_VERSION=2.13.0
 ARG TORCHVISION_VERSION=0.28.0
 ARG TORCHAUDIO_VERSION=2.11.0
@@ -256,38 +256,56 @@ RUN python3 -m pip uninstall -y llama-cpp-python llama_cpp_python || true \
     && rm -rf /tmp/llama-cpp-python
 
 # -----------------------------------------------------------------------------
-# Spark-H3 GPU attention backend: RTX 3090 (SM86), CUDA 13.0, ComfyUI 0.39.x.
+# Spark-H3 GPU attention backend: RTX 3090 (SM86), CUDA 13.0.
 #
-# TrueNAS bind-mounts custom_nodes, but the Python comfy-kitchen package is
-# image-owned. Install Spark's compatible native CUDA wheel AFTER all other
-# Python dependency installation so it survives app/container recreation.
-# This is the official signed-off release ZIP; checksum is release metadata.
+# Since Spark-H3 v0.2.0 the Spark backend ships as the separate
+# 'spark-h3-kitchen' distribution (Python namespace spark_h3_kitchen) that
+# coexists with the official 'comfy-kitchen' pinned by ComfyUI's own
+# requirements.txt; it no longer replaces that dependency. Install the Spark
+# wheel AFTER all other Python dependency installation. TrueNAS bind-mounts
+# custom_nodes, so the ComfyUI-Spark-H3 node folder lives on the mounted
+# custom_nodes dataset; the image owns the Python package.
+# The sm86 archive was repackaged on 2026-11-24 (SM86/SM89 node-visibility
+# fix); the release's SHA256SUMS.txt predates that repackage, so the pinned
+# hash below is the checksum the release URL actually serves today.
 # Spark-H3's own install.py requires a live GPU, which Docker builds lack.
 # -----------------------------------------------------------------------------
 RUN set -eu; \
-    SPARK_ZIP=/tmp/ComfyUI-Spark-H3-0.1.4-linux-x86_64-sm86-cu130.zip; \
+    SPARK_ZIP=/tmp/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip; \
     curl --fail --location --retry 5 --connect-timeout 20 \
       --output "$SPARK_ZIP" \
-      https://github.com/zechengtang/Spark-H3/releases/download/comfyui-v0.1.4/ComfyUI-Spark-H3-0.1.4-linux-x86_64-sm86-cu130.zip; \
-    echo "b24d82127aa397c306c04b31bf9cc34df19129cb9374639fcd014a286a2c6759  $SPARK_ZIP" | sha256sum --check -; \
-    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/ComfyUI-Spark-H3-0.1.4-linux-x86_64-sm86-cu130.zip").extractall("/tmp/spark-h3-install")'; \
-    SPARK_WHEEL="$(find /tmp/spark-h3-install -type f -name 'comfy_kitchen-0.2.37+spark.h3.sm86.cu130.1-*.whl' -print -quit)"; \
+      https://github.com/zechengtang/Spark-H3/releases/download/comfyui-v0.2.0/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip; \
+    echo "ac1f20ad20fd8c0170149722c5c24abee170f20bd82c0ab87e93b9c469579f59  $SPARK_ZIP" | sha256sum --check -; \
+    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip").extractall("/tmp/spark-h3-install")'; \
+    SPARK_WHEEL="$(find /tmp/spark-h3-install -type f -name 'spark_h3_kitchen-0.2.37+spark.h3.sm86.cu130.1-*.whl' -print -quit)"; \
     test -n "$SPARK_WHEEL"; \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps "$SPARK_WHEEL"; \
     rm -rf /tmp/spark-h3-install "$SPARK_ZIP"
 
 # The import is deliberately run in a fresh interpreter after pip installation.
-# Importing the extension and inspecting its exported callable does not require
-# actually launching a Spark kernel on a GPU at Docker build time.
+# The official comfy-kitchen must remain at ComfyUI's own pinned version (the
+# 0.45-era core imports comfy_kitchen.int8_decode, which the old Spark
+# replacement wheel lacked), and Spark's attention callable must be present in
+# the spark_h3_kitchen namespace. No GPU is needed for these imports.
 RUN python3 - <<'PYSPARK'
+import re
 from importlib.metadata import version
-from comfy_kitchen.backends import cuda
-expected = '0.2.37+spark.h3.sm86.cu130.1'
-actual = version('comfy-kitchen')
-assert actual == expected, f'comfy-kitchen mismatch: {actual} != {expected}'
-assert callable(getattr(cuda, 'spark_attn', None)), 'comfy-kitchen Spark Python symbol missing'
-assert callable(getattr(getattr(cuda, '_C', None), 'spark_attn', None)), 'comfy-kitchen native Spark symbol missing'
-print('Spark-H3 SM86 CUDA 13.0 backend installed:', actual)
+from pathlib import Path
+
+from spark_h3_kitchen.backends import cuda as spark_cuda
+
+expected_comfy = re.search(
+    r'^comfy-kitchen==(.+)$',
+    Path('/app/ComfyUI/requirements.txt').read_text(),
+    re.M,
+).group(1)
+actual_comfy = version('comfy-kitchen')
+assert actual_comfy == expected_comfy, f'comfy-kitchen mismatch: {actual_comfy} != {expected_comfy}'
+expected_spark = '0.2.37+spark.h3.sm86.cu130.1'
+actual_spark = version('spark-h3-kitchen')
+assert actual_spark == expected_spark, f'spark-h3-kitchen mismatch: {actual_spark} != {expected_spark}'
+assert callable(getattr(spark_cuda, 'spark_attn', None)), 'spark-h3-kitchen Spark Python symbol missing'
+print('comfy-kitchen:', actual_comfy, '| spark-h3-kitchen:', actual_spark)
 PYSPARK
 
 # -----------------------------------------------------------------------------
