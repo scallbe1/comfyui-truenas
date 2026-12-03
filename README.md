@@ -6,6 +6,59 @@ custom-node collection actually installed on the server: current MiniMax H3
 video workflows, local-LLM inference through llama-cpp-python, and the
 face/segmentation support those workflows use.
 
+## Major Priorities
+
+Ten priorities describe what this environment is built to do and how it is
+kept dependable. The activities under each are the real workloads the server
+runs today.
+
+1. **Long-form video rendering.** The primary workload is full-length videos:
+   a song or script is broken into many 12-second segments, rendered
+   sequentially, and stitched into one file without a mid-run human step.
+   ComfyUI-H3-Continuum is patched at build time to accept up to 256 chunks
+   per run (the upstream limit of 16 covers only short clips), and chunk
+   state is stored per run so a completed pass can be resumed or re-cut
+   without re-rendering finished segments.
+2. **Music-driven character video.** Outfit- and dance-sequence videos are
+   driven by an audio track: segment count and timing come from the song, and
+   each segment is conditioned on its own outfit/reference stills. The
+   Ref2VA + LightX2V 8-step path in the image exists for this activity —
+   reference-guided generation at eight sampler steps per segment keeps a
+   multi-segment video inside an overnight window on one RTX 3090.
+3. **Character and scene consistency.** The same performer across dozens of
+   segments relies on reference-image conditioning, face analysis/blending
+   (InsightFace and the ReActor-family nodes), and background/scene locks.
+   OpenCV, insightface, segment-anything/SAM2, and rembg are in the image for
+   this activity and the face/segmentation steps inside the video graphs.
+4. **Local-LLM orchestration inside workflows.** Graphs call a local LLM for
+   scene planning, prompt authoring, and per-segment direction instead of a
+   cloud API: llama-cpp-python compiled with CUDA 13/GPU offload is baked
+   into the image, and long prompt caches stay warm for repeated planner
+   calls. LLM endpoints are pinned per workflow family so an inference server
+   move only requires editing the server once.
+5. **Full-run automation without babysitting.** A run is launched headlessly
+   (saved workflow, queued through the HTTP API), monitored through the
+   queue/history endpoints and output-tree watchers, and fails loudly: every
+   run writes to a stamped, dated output folder, and the container supervises
+   ComfyUI so the Manager's restart button does not touch the TrueNAS app.
+6. **Deployment pinned and boot-independent.** The app runs an immutable
+   image tag with `pull_policy: missing`; a boot never depends on the
+   registry or DNS. See *Updating the Container*.
+7. **Everything mutable lives on datasets.** Models, custom nodes, inputs,
+   outputs, user configuration, and the Hugging Face cache are bind-mounted,
+   so container replacement loses nothing; image-owned node packs
+   (ComfyUI-H3-Continuum) are restored by the entrypoint at every start.
+8. **Verified GPU correctness.** CUDA builds are compiled in-image for the
+   target SM level and verified at runtime (`llama_cpp` GPU offload true;
+   SageAttention kernels for SM 8.6), including after Manager reinstalls a
+   node package.
+9. **Reproducible builds.** ComfyUI is pinned to an official release tag, the
+   exact ComfyUI and H3 commits are recorded under `/opt/`, and CI pushes the
+   immutable SHA tag for every Dockerfile change.
+10. **Single-edit adoption and rollback.** A new build is adopted by changing
+    one image tag in the custom app; rolling back is the same edit in reverse,
+    because older immutable tags remain pullable.
+
 ## Included Platform
 
 - ComfyUI v0.45.0 with the integrated ComfyUI Manager
