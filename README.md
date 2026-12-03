@@ -8,7 +8,7 @@ face/segmentation support those workflows use.
 
 ## Included Platform
 
-- ComfyUI v0.45.0 with the integrated ComfyUI Manager
+- ComfyUI v0.44.2 with the integrated ComfyUI Manager
 - Python 3.12 on Ubuntu 24.04, CUDA 13.0.3 with cuDNN
 - PyTorch 2.13.0, Torchvision 0.28.0, Torchaudio 2.11.0 (CUDA 13 builds)
 - SageAttention 2.2.0 for SM 8.6
@@ -67,6 +67,14 @@ Ref2V acceleration. It works with the current versions of:
 - ComfyUI-H3-Continuum
 - ComfyUI-Spark-H3
 
+Since Spark-H3 v0.2.0 the Spark attention backend is the separate
+`spark-h3-kitchen` Python package (SM86/CUDA 13 wheel, the release's
+recommended 0.2.37 variant) baked into the image; it coexists with the
+official `comfy-kitchen` package that ComfyUI pins, and the node folder
+lives in the mounted custom_nodes dataset. Spark-H3 is validated upstream
+against ComfyUI 0.38.x-0.40.x and 0.42.x-0.44.x, which is why this image
+pins v0.44.2 rather than the current v0.45+ line.
+
 ## Local LLM (llama-cpp-python)
 
 The build uses the JamePeng fork at commit
@@ -116,7 +124,7 @@ services:
       - HF_HUB_CACHE=/opt/huggingface/hub
       - HF_HUB_DOWNLOAD_TIMEOUT=600
 
-    image: ghcr.io/scallbe1/comfyui-truenas:ecefe1e
+    image: ghcr.io/scallbe1/comfyui-truenas:619cedf
 
     ports:
       - "8188:8188"
