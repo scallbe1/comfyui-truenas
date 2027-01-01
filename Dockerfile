@@ -218,10 +218,13 @@ RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
     --index-url https://download.pytorch.org/whl/cu130
 
 # Build SageAttention 2.2.0 CUDA kernels for the RTX 3090 (SM 8.6).
-# The upstream 2.2.0 PyPI publication failed, so install the official Git tag.
-# This requires the CUDA development base image already used above.
-RUN TORCH_CUDA_ARCH_LIST="8.6" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps \
-    "git+https://github.com/thu-ml/SageAttention.git@v2.2.0"
+# PyTorch 2.14+ headers require C++20, but SageAttention v2.2.0 explicitly
+# selects C++17 for both the host compiler and nvcc. Patch those two flags
+# in the pinned source before building; fail if upstream source differs.
+RUN git clone --depth 1 --branch v2.2.0 https://github.com/thu-ml/SageAttention.git /tmp/sageattention \
+    && python3 -c 'from pathlib import Path; p = Path("/tmp/sageattention/setup.py"); s = p.read_text(); assert s.count("-std=c++17") == 2, "Unexpected SageAttention compiler flags"; p.write_text(s.replace("-std=c++17", "-std=c++20"))' \
+    && TORCH_CUDA_ARCH_LIST="8.6" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps /tmp/sageattention \
+    && rm -rf /tmp/sageattention
 
 # -----------------------------------------------------------------------------
 # ONNX Runtime
