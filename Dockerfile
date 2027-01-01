@@ -2,11 +2,13 @@ FROM nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
 
 # Use the official ComfyUI release tag for reproducible GitHub Actions / GHCR
 # builds. ComfyUI's own requirements.txt controls its Python dependencies.
-ARG COMFYUI_REF=v0.44.2
-ARG TORCH_VERSION=2.13.0
-ARG TORCHVISION_VERSION=0.28.0
+ARG COMFYUI_REF=v0.48.0
+ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
 ARG TORCHAUDIO_VERSION=2.11.0
-ARG LLAMA_CPP_PYTHON_REF=34c1bfbce3ad485d31e67039fa9200e6ab49882e
+ARG LLAMA_CPP_PYTHON_REF=d37be540b713f863e6cba1a4c6ff5e8f934379d0
+ARG H3_CONTINUUM_REF=v4.0.1
+ARG SAM2_REF=2b90b9f5ceec907a1c18123530e92e794ad901a4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
@@ -103,9 +105,9 @@ RUN printf '%s\n' \
 # fragile when another package legitimately installed a newer release.
 RUN printf '%s\n' \
         'numpy==1.26.4' \
-        'torch==2.13.0' \
-        'torchvision==0.28.0' \
-        'torchaudio==2.11.0' \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
         > /opt/pip-constraints.txt
 
 ENV PIP_CONSTRAINT=/opt/pip-constraints.txt
@@ -137,6 +139,7 @@ RUN git clone --filter=blob:none \
         https://github.com/Comfy-Org/ComfyUI.git . \
     && git checkout --detach "${COMFYUI_REF}" \
     && git rev-parse HEAD | tee /opt/comfyui-git-commit.txt \
+    && grep -hE "^[A-Za-z0-9_.-]+==" requirements.txt manager_requirements.txt >> /opt/pip-constraints.txt \
     && python3 -m pip install --no-cache-dir -r requirements.txt \
     && python3 -m pip install --no-cache-dir -r manager_requirements.txt
 
@@ -168,7 +171,7 @@ RUN python3 -m pip install --no-cache-dir \
     ultralytics \
     onnx \
     safetensors \
-    insightface \
+    "insightface==2.2" \
     segment-anything \
     "bitsandbytes>=0.50.0" \
     diffusers
@@ -195,7 +198,7 @@ RUN python3 -m pip install --no-cache-dir \
 # SAM2 and NVIDIA VFX
 # -----------------------------------------------------------------------------
 RUN python3 -m pip install --no-cache-dir \
-    git+https://github.com/facebookresearch/sam2.git
+    "git+https://github.com/facebookresearch/sam2.git@${SAM2_REF}"
 
 # -----------------------------------------------------------------------------
 # Re-establish the critical numerical / PyTorch stack after broad dependencies.
@@ -215,10 +218,13 @@ RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
     --index-url https://download.pytorch.org/whl/cu130
 
 # Build SageAttention 2.2.0 CUDA kernels for the RTX 3090 (SM 8.6).
-# The upstream 2.2.0 PyPI publication failed, so install the official Git tag.
-# This requires the CUDA development base image already used above.
-RUN TORCH_CUDA_ARCH_LIST="8.6" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps \
-    "git+https://github.com/thu-ml/SageAttention.git@v2.2.0"
+# PyTorch 2.14+ headers require C++20, but SageAttention v2.2.0 explicitly
+# selects C++17 for both the host compiler and nvcc. Patch those two flags
+# in the pinned source before building; fail if upstream source differs.
+RUN git clone --depth 1 --branch v2.2.0 https://github.com/thu-ml/SageAttention.git /tmp/sageattention \
+    && python3 -c 'from pathlib import Path; p = Path("/tmp/sageattention/setup.py"); s = p.read_text(); assert s.count("-std=c++17") == 2, "Unexpected SageAttention compiler flags"; p.write_text(s.replace("-std=c++17", "-std=c++20"))' \
+    && TORCH_CUDA_ARCH_LIST="8.6" python3 -m pip install --no-cache-dir --no-build-isolation --no-deps /tmp/sageattention \
+    && rm -rf /tmp/sageattention
 
 # -----------------------------------------------------------------------------
 # ONNX Runtime
@@ -233,9 +239,23 @@ RUN TORCH_CUDA_ARCH_LIST="8.6" python3 -m pip install --no-cache-dir --no-build-
 # Keep only the GPU distribution so CUDAExecutionProvider cannot be shadowed by
 # the CPU wheel.
 # -----------------------------------------------------------------------------
-RUN python3 -m pip uninstall -y onnxruntime onnxruntime-gpu || true \
+RUN python3 -m pip uninstall -y onnxruntime onnxruntime-gpu \
     && python3 -m pip install --no-cache-dir \
         "onnxruntime-gpu==1.30.0"
+
+# InsightFace 2.2 declares the CPU distribution name, although the GPU wheel
+# exposes the same onnxruntime Python API. Repackage the exact upstream wheel
+# with only that dependency name corrected, so RECORD hashes are regenerated
+# and pip check remains strict. Do not install both ORT variants.
+RUN set -eu; \
+    mkdir -p /tmp/insightface-wheel/original /tmp/insightface-wheel/unpacked /tmp/insightface-wheel/patched; \
+    python3 -m pip download --no-deps --only-binary=:all: --dest /tmp/insightface-wheel/original "insightface==2.2"; \
+    python3 -m wheel unpack /tmp/insightface-wheel/original/insightface-2.2-*.whl --dest /tmp/insightface-wheel/unpacked; \
+    python3 -c 'import re; from pathlib import Path; p = Path("/tmp/insightface-wheel/unpacked/insightface-2.2/insightface-2.2.dist-info/METADATA"); s = p.read_text(); s, n = re.subn(r"(?im)^Requires-Dist: onnxruntime(?=[\s;(<=>!~]|$)", "Requires-Dist: onnxruntime-gpu", s); assert n == 1, f"Expected one InsightFace ORT dependency, found {n}"; p.write_text(s)'; \
+    python3 -m wheel pack /tmp/insightface-wheel/unpacked/insightface-2.2 --dest-dir /tmp/insightface-wheel/patched; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall /tmp/insightface-wheel/patched/insightface-2.2-*.whl; \
+    rm -rf /tmp/insightface-wheel; \
+    python3 -m pip check
 
 # -----------------------------------------------------------------------------
 # llama-cpp-python built for CUDA 13 / SM86 (comfyui-llama-cpp imports llama_cpp)
@@ -263,23 +283,26 @@ RUN python3 -m pip uninstall -y llama-cpp-python llama_cpp_python || true \
 # coexists with the official 'comfy-kitchen' pinned by ComfyUI's own
 # requirements.txt; it no longer replaces that dependency. Install the Spark
 # wheel AFTER all other Python dependency installation. TrueNAS bind-mounts
-# custom_nodes, so the ComfyUI-Spark-H3 node folder lives on the mounted
-# custom_nodes dataset; the image owns the Python package.
-# The sm86 archive was repackaged on 2026-11-24 (SM86/SM89 node-visibility
-# fix); the release's SHA256SUMS.txt predates that repackage, so the pinned
-# hash below is the checksum the release URL actually serves today.
+# custom_nodes, so the entrypoint links the matching image-owned node code
+# into that mount, backing up any older checkout.
+# v0.2.1 is the newest published Linux SM86 package; v0.2.2 has no
+# Linux SM86 asset. v0.2.1 reuses the tested 0.2.37 wheel and fixes the
+# standalone node interface for ComfyUI 0.48. Install matching node code too.
 # Spark-H3's own install.py requires a live GPU, which Docker builds lack.
 # -----------------------------------------------------------------------------
 RUN set -eu; \
-    SPARK_ZIP=/tmp/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip; \
+    SPARK_ZIP=/tmp/ComfyUI-Spark-H3-0.2.1-linux-x86_64-sm86-cu130.zip; \
     curl --fail --location --retry 5 --connect-timeout 20 \
       --output "$SPARK_ZIP" \
-      https://github.com/zechengtang/Spark-H3/releases/download/comfyui-v0.2.0/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip; \
-    echo "ac1f20ad20fd8c0170149722c5c24abee170f20bd82c0ab87e93b9c469579f59  $SPARK_ZIP" | sha256sum --check -; \
-    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/ComfyUI-Spark-H3-0.2.0-linux-x86_64-sm86-cu130.zip").extractall("/tmp/spark-h3-install")'; \
+      https://github.com/zechengtang/Spark-H3/releases/download/comfyui-v0.2.1/ComfyUI-Spark-H3-0.2.1-linux-x86_64-sm86-cu130.zip; \
+    echo "35fe84bacf6a262d6563e43cf39305ee1f7b15310e3c4e50c6db6b591eae0e04  $SPARK_ZIP" | sha256sum --check -; \
+    python3 -c 'import zipfile; zipfile.ZipFile("/tmp/ComfyUI-Spark-H3-0.2.1-linux-x86_64-sm86-cu130.zip").extractall("/tmp/spark-h3-install")'; \
     SPARK_WHEEL="$(find /tmp/spark-h3-install -type f -name 'spark_h3_kitchen-0.2.37+spark.h3.sm86.cu130.1-*.whl' -print -quit)"; \
     test -n "$SPARK_WHEEL"; \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps "$SPARK_WHEEL"; \
+    test -f /tmp/spark-h3-install/ComfyUI-Spark-H3/__init__.py; \
+    mv /tmp/spark-h3-install/ComfyUI-Spark-H3 /opt/ComfyUI-Spark-H3; \
+    find /opt/ComfyUI-Spark-H3 -type f -name '*.whl' -delete; \
     rm -rf /tmp/spark-h3-install "$SPARK_ZIP"
 
 # The import is deliberately run in a fresh interpreter after pip installation.
@@ -309,6 +332,8 @@ print('comfy-kitchen:', actual_comfy, '| spark-h3-kitchen:', actual_spark)
 PYSPARK
 
 # -----------------------------------------------------------------------------
+RUN python3 -m pip check
+
 # Non-brittle build smoke test
 #
 # This intentionally checks only that the core Python packages can be imported
@@ -328,6 +353,25 @@ import torchaudio
 import torchvision
 from pathlib import Path
 from comfyui_version import __version__ as comfyui_version
+import sageattention
+import insightface
+
+assert version("llama-cpp-python") == "0.4.12", version("llama-cpp-python")
+# GitHub-hosted builders do not expose an NVIDIA device. Validate the
+# compiled CUDA library on disk here; check device discovery only on a GPU host.
+from importlib.metadata import distribution
+cuda_libs = [
+    distribution("llama-cpp-python").locate_file(path)
+    for path in distribution("llama-cpp-python").files or []
+    if "libggml-cuda.so" in path.name
+]
+assert any(path.is_file() for path in cuda_libs), "llama.cpp CUDA backend library missing"
+if torch.cuda.is_available():
+    import llama_cpp
+    assert llama_cpp.llama_supports_gpu_offload(), "llama.cpp CUDA backend missing"
+else:
+    print("llama.cpp CUDA library present; physical GPU offload test requires a GPU host")
+assert torch.version.cuda and torch.version.cuda.startswith("13.0"), torch.version.cuda
 
 commit_file = Path("/opt/comfyui-git-commit.txt")
 comfyui_commit = commit_file.read_text(encoding="utf-8").strip() if commit_file.exists() else "unknown"
@@ -366,13 +410,13 @@ for package in (
     try:
         print(f"{package}: {version(package)}")
     except PackageNotFoundError:
-        print(f"{package}: package metadata not found")
+        raise SystemExit(f"Required package metadata not found: {package}")
 PY
 
 # -----------------------------------------------------------------------------
 # Runtime entrypoint
 # -----------------------------------------------------------------------------
-# Install the latest H3 Continuum main into the image (not underneath the
+# Install the pinned H3 Continuum release into the image (not underneath the
 # persistent custom_nodes mount). The patch is embedded in this Dockerfile,
 # so the GitHub repository only needs a replacement Dockerfile.
 RUN cat > /usr/local/bin/patch_h3_continuum_longrun.py <<'H3PATCH'
@@ -385,7 +429,7 @@ import argparse
 import ast
 import sys
 
-REPLACEMENTS = {'v2/prompts.py': [('if not 1<=chunks<=16: raise PromptPlanError("chunks must be between 1 and 16")', 'if not 1<=chunks<=256: raise PromptPlanError("chunks must be between 1 and 256")'), ('if not 1<=chunks<=16: raise PromptPlanError("prompt-plan chunks are invalid")', 'if not 1<=chunks<=256: raise PromptPlanError("prompt-plan chunks are invalid")')], 'v2/nodes.py': [('"chunks": (\n                    "INT",\n                    {"default": 3, "min": 1, "max": 16, "step": 1},', '"chunks": (\n                    "INT",\n                    {"default": 3, "min": 1, "max": 256, "step": 1},'), ('"reroll_from_chunk": (\n                    "INT",\n                    {\n                        "default": 0,\n                        "min": 0,\n                        "max": 16,', '"reroll_from_chunk": (\n                    "INT",\n                    {\n                        "default": 0,\n                        "min": 0,\n                        "max": 256,')], 'v3/nodes.py': [('f"Chunk {index}" for index in range(1, 17)', 'f"Chunk {index}" for index in range(1, 257)'), ('{"default": 0, "min": 0, "max": 16, "step": 1}', '{"default": 0, "min": 0, "max": 256, "step": 1}'), ('("INT", {"default": 3, "min": 1, "max": 16, "step": 1})', '("INT", {"default": 3, "min": 1, "max": 256, "step": 1})'), ('"chunks": (\n                    "INT",\n                    {\n                        "default": 3,\n                        "min": 1,\n                        "max": 16,', '"chunks": (\n                    "INT",\n                    {\n                        "default": 3,\n                        "min": 1,\n                        "max": 256,'), ('                "reference_audio_vae": (\n                    "VAE",\n                    {"tooltip": "Audio VAE used only by the legacy single Reference Audio input."},\n                ),\n            },', '                "reference_audio_vae": (\n                    "VAE",\n                    {"tooltip": "Audio VAE used only by the legacy single Reference Audio input."},\n                ),\n                "storage_subfolder": (\n                    "STRING",\n                    {\n                        "default": "video",\n                        "display_name": "Run Storage Subfolder",\n                        "advanced": False,\n                        "tooltip": "Subfolder of the ComfyUI output directory that holds this run\'s project storage (project.json, revisions, AV chunks).",\n                    },\n                ),\n            },'), ('        with run_storage_scope(\n            storage_name, prompt=prompt, unique_id=unique_id\n        ) as storage:', '        with run_storage_scope(\n            storage_name, prompt=prompt, unique_id=unique_id,\n            subfolder=str(storage_subfolder or "video"),\n        ) as storage:'), ('        run_name="",\n        reference_size="Match Output",', '        run_name="",\n        storage_subfolder="video",\n        reference_size="Match Output",')], 'v3/driving_nodes.py': [('"max": 16,\n                "step": 1,\n                "advanced": True,\n                "display_name": "Selected Take Group"', '"max": 256,\n                "step": 1,\n                "advanced": True,\n                "display_name": "Selected Take Group"')], 'web/project_id.js': [('Math.min(16, Number.parseInt(chunks, 10) || 1)', 'Math.min(256, Number.parseInt(chunks, 10) || 1)'), ('const RUN_STORAGE_WIDGET = "run_storage";\nconst REFERENCE_SIZE_WIDGET = "reference_size";', 'const RUN_STORAGE_WIDGET = "run_storage";\nconst STORAGE_SUBFOLDER_WIDGET = "storage_subfolder";\nconst storageSubfolderOf = (node) => String(findWidget(node, STORAGE_SUBFOLDER_WIDGET)?.value ?? "").trim() || "video";\nconst REFERENCE_SIZE_WIDGET = "reference_size";'), ('subfolder=${encodeURIComponent(`h3_continuum/runs/${storageName}`)}', 'subfolder=${encodeURIComponent(`${storageSubfolderOf(node)}/${storageName}`)}'), ('const subfolder = `h3_continuum/runs/${runName}`;', 'const subfolder = `${storageSubfolderOf(node)}/${runName}`;')], 'run_storage.py': [('class RunStorageController:\n    def __init__(self, run_name: str):\n        self.run_name = sanitize_run_name(run_name)\n        self.run_root = _output_root() / "h3_continuum" / "runs" / self.run_name', 'def _clean_storage_subfolder(value: str) -> str:\n    text = str(value or "").strip().strip("/\\\\")\n    parts = [p for p in text.replace("\\\\", "/").split("/") if p and p != "."]\n    return "/".join(parts) or "video"\n\n\nclass RunStorageController:\n    def __init__(self, run_name: str, subfolder: str = "video"):\n        self.run_name = sanitize_run_name(run_name)\n        self.storage_subfolder = _clean_storage_subfolder(subfolder)\n        self.run_root = _output_root() / self.storage_subfolder / self.run_name'), ('def run_storage_scope(\n    run_name: str, *, prompt: Any = None, unique_id: Any = None\n) -> RunStorageController:\n    controller = RunStorageController(run_name)', 'def run_storage_scope(\n    run_name: str, *, prompt: Any = None, unique_id: Any = None,\n    subfolder: str = "video",\n) -> RunStorageController:\n    controller = RunStorageController(run_name, subfolder=subfolder)')], 'project_manager_api.py': [('Path(folder_paths.get_output_directory()) / "h3_continuum" / "runs")', 'Path(folder_paths.get_output_directory()) / "video")')], 'v3/reference_images_v39.py': [('MAX_CHUNKS = 16', 'MAX_CHUNKS = 256')], 'v3/easy_nodes.py': [('EASY_MAX_CHUNKS = 16', 'EASY_MAX_CHUNKS = 256')]}
+REPLACEMENTS = {'v2/prompts.py': [('if not 1<=chunks<=16: raise PromptPlanError("chunks must be between 1 and 16")', 'if not 1<=chunks<=256: raise PromptPlanError("chunks must be between 1 and 256")'), ('if not 1<=chunks<=16: raise PromptPlanError("prompt-plan chunks are invalid")', 'if not 1<=chunks<=256: raise PromptPlanError("prompt-plan chunks are invalid")')], 'v2/nodes.py': [('"chunks": (\n                    "INT",\n                    {"default": 3, "min": 1, "max": 16, "step": 1},', '"chunks": (\n                    "INT",\n                    {"default": 3, "min": 1, "max": 256, "step": 1},'), ('"reroll_from_chunk": (\n                    "INT",\n                    {\n                        "default": 0,\n                        "min": 0,\n                        "max": 16,', '"reroll_from_chunk": (\n                    "INT",\n                    {\n                        "default": 0,\n                        "min": 0,\n                        "max": 256,')], 'v3/nodes.py': [('f"Chunk {index}" for index in range(1, 17)', 'f"Chunk {index}" for index in range(1, 257)'), ('{"default": 0, "min": 0, "max": 16, "step": 1}', '{"default": 0, "min": 0, "max": 256, "step": 1}'), ('("INT", {"default": 3, "min": 1, "max": 16, "step": 1})', '("INT", {"default": 3, "min": 1, "max": 256, "step": 1})'), ('"chunks": (\n                    "INT",\n                    {\n                        "default": 3,\n                        "min": 1,\n                        "max": 16,', '"chunks": (\n                    "INT",\n                    {\n                        "default": 3,\n                        "min": 1,\n                        "max": 256,'), ('                "reference_audio_vae": (\n                    "VAE",\n                    {"tooltip": "Audio VAE used only by the legacy single Reference Audio input."},\n                ),\n            },', '                "reference_audio_vae": (\n                    "VAE",\n                    {"tooltip": "Audio VAE used only by the legacy single Reference Audio input."},\n                ),\n                "storage_subfolder": (\n                    "STRING",\n                    {\n                        "default": "video",\n                        "display_name": "Run Storage Subfolder",\n                        "advanced": False,\n                        "tooltip": "Subfolder of the ComfyUI output directory that holds this run\'s project storage (project.json, revisions, AV chunks).",\n                    },\n                ),\n            },'), ('        with run_storage_scope(\n            storage_name, prompt=prompt, unique_id=unique_id\n        ) as storage:', '        with run_storage_scope(\n            storage_name, prompt=prompt, unique_id=unique_id,\n            subfolder=str(storage_subfolder or "video"),\n        ) as storage:'), ('        run_name="",\n        reference_size="Match Output",', '        run_name="",\n        storage_subfolder="video",\n        reference_size="Match Output",')], 'v3/driving_nodes.py': [('"max": 16,\n                "step": 1,\n                "advanced": True,\n                "display_name": "Selected Take Group"', '"max": 256,\n                "step": 1,\n                "advanced": True,\n                "display_name": "Selected Take Group"')], 'web/project_id.js': [('Math.min(16, Number.parseInt(chunks, 10) || 1)', 'Math.min(256, Number.parseInt(chunks, 10) || 1)'), ('const RUN_STORAGE_WIDGET = "run_storage";\nconst REFERENCE_SIZE_WIDGET = "reference_size";', 'const RUN_STORAGE_WIDGET = "run_storage";\nconst STORAGE_SUBFOLDER_WIDGET = "storage_subfolder";\nconst storageSubfolderOf = (node) => String(findWidget(node, STORAGE_SUBFOLDER_WIDGET)?.value ?? "").trim() || "video";\nconst REFERENCE_SIZE_WIDGET = "reference_size";'), ('subfolder=${encodeURIComponent(`h3_continuum/runs/${storageName}`)}', 'subfolder=${encodeURIComponent(`${storageSubfolderOf(node)}/${storageName}`)}'), ('const subfolder = `h3_continuum/runs/${runName}`;', 'const subfolder = `${storageSubfolderOf(node)}/${runName}`;')], 'run_storage.py': [('class RunStorageController:\n    def __init__(self, run_name: str):\n        self.run_name = sanitize_run_name(run_name)\n        self.run_root = _output_root() / "h3_continuum" / "runs" / self.run_name', 'def _clean_storage_subfolder(value: str) -> str:\n    text = str(value or "").strip().strip("/\\\\")\n    parts = [p for p in text.replace("\\\\", "/").split("/") if p and p != "."]\n    if ".." in parts or any(":" in p for p in parts):\n        raise RunStorageError("Run Storage Subfolder must stay within the output directory")\n    return "/".join(parts) or "video"\n\n\nclass RunStorageController:\n    def __init__(self, run_name: str, subfolder: str = "video"):\n        self.run_name = sanitize_run_name(run_name)\n        self.storage_subfolder = _clean_storage_subfolder(subfolder)\n        output_root = _output_root().resolve()\n        self.run_root = (output_root / self.storage_subfolder / self.run_name).resolve()\n        if not self.run_root.is_relative_to(output_root):\n            raise RunStorageError("Run Storage path escapes the output directory")'), ('def run_storage_scope(\n    run_name: str, *, prompt: Any = None, unique_id: Any = None\n) -> RunStorageController:\n    controller = RunStorageController(run_name)', 'def run_storage_scope(\n    run_name: str, *, prompt: Any = None, unique_id: Any = None,\n    subfolder: str = "video",\n) -> RunStorageController:\n    controller = RunStorageController(run_name, subfolder=subfolder)')], 'project_manager_api.py': [('Path(folder_paths.get_output_directory()) / "h3_continuum" / "runs")', 'Path(folder_paths.get_output_directory()) / "video")')], 'v3/reference_images_v39.py': [('MAX_CHUNKS = 16', 'MAX_CHUNKS = 256')], 'v3/easy_nodes.py': [('EASY_MAX_CHUNKS = 16', 'EASY_MAX_CHUNKS = 256')]}
 
 def apply(root: Path):
     paths = {}
@@ -423,7 +467,7 @@ if __name__ == "__main__":
     apply(args.repo.resolve())
 H3PATCH
 
-RUN git clone --depth 1 --branch main \
+RUN git clone --depth 1 --branch "${H3_CONTINUUM_REF}" \
         https://github.com/ukr8b3g-cmyk/ComfyUI-H3-Continuum.git \
         /opt/ComfyUI-H3-Continuum \
     && python3 /usr/local/bin/patch_h3_continuum_longrun.py /opt/ComfyUI-H3-Continuum \
@@ -456,6 +500,19 @@ if [[ ! -L "${CONTINUUM_NODE_DIR}" ]] || [[ "$(readlink "${CONTINUUM_NODE_DIR}")
     ln -s "${CONTINUUM_IMAGE_DIR}" "${CONTINUUM_NODE_DIR}"
 fi
 echo "[INFO] H3 Continuum ready: $(cat /opt/h3-continuum-git-commit.txt); 256-chunk patch applied"
+
+# Keep the standalone Spark node and its architecture-specific wheel in sync.
+SPARK_IMAGE_DIR=/opt/ComfyUI-Spark-H3
+SPARK_NODE_DIR=/app/ComfyUI/custom_nodes/ComfyUI-Spark-H3
+if [[ ! -L "$SPARK_NODE_DIR" ]] || [[ "$(readlink "$SPARK_NODE_DIR")" != "$SPARK_IMAGE_DIR" ]]; then
+    if [[ -e "$SPARK_NODE_DIR" || -L "$SPARK_NODE_DIR" ]]; then
+        BACKUP_ROOT=/app/ComfyUI/user/custom-node-backups
+        mkdir -p "$BACKUP_ROOT"
+        mv "$SPARK_NODE_DIR" "$BACKUP_ROOT/ComfyUI-Spark-H3-$(date -u +%Y%m%dT%H%M%SZ)-$"
+    fi
+    ln -s "$SPARK_IMAGE_DIR" "$SPARK_NODE_DIR"
+fi
+echo "[INFO] Spark-H3 v0.2.1 ready"
 
 # Compile JIT extensions only for CUDA architectures actually visible to the
 # container. This supports homogeneous or mixed visible GPU sets and avoids
@@ -557,6 +614,48 @@ SHENTRY
 RUN sed -i 's/\r$//' /usr/local/bin/comfyui-entrypoint \
     && chmod +x /usr/local/bin/comfyui-entrypoint \
     && bash -n /usr/local/bin/comfyui-entrypoint
+
+# Boot the core server on CPU in CI (no GPU or mounted datasets available).
+# This verifies more than imports: the HTTP API must return real node metadata.
+RUN python3 - <<'PYBOOT'
+import json
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+with tempfile.TemporaryDirectory() as tmp:
+    with open(tmp + "/boot.log", "w+") as log:
+        proc = subprocess.Popen(
+            ["python3", "main.py", "--cpu", "--disable-all-custom-nodes",
+             "--listen", "127.0.0.1", "--port", "18188", "--user-directory", tmp],
+            stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(120):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"ComfyUI exited: {proc.returncode}")
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:18188/object_info", timeout=5) as response:
+                        nodes = json.load(response)
+                    assert "KSampler" in nodes, "Core node missing"
+                    print("CPU startup and node API smoke test passed")
+                    break
+                except (OSError, TimeoutError):
+                    time.sleep(2)
+            else:
+                raise RuntimeError("ComfyUI CPU startup timed out")
+        except BaseException:
+            log.seek(0)
+            print(log.read())
+            raise
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+PYBOOT
 
 EXPOSE 8188
 

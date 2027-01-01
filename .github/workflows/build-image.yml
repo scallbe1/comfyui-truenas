@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - upgrade/2027-01-01
     paths:
       - Dockerfile
       - .github/workflows/build-image.yml
@@ -43,16 +44,17 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=
-            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=raw,value=${{ inputs.version }},enable=${{ github.ref == 'refs/heads/main' && inputs.version != '' }}
 
-      - name: Build and publish image
+      - name: Build, test and publish image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
+          pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
