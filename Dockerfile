@@ -171,7 +171,7 @@ RUN python3 -m pip install --no-cache-dir \
     ultralytics \
     onnx \
     safetensors \
-    insightface \
+    "insightface==2.2" \
     segment-anything \
     "bitsandbytes>=0.50.0" \
     diffusers
@@ -239,9 +239,23 @@ RUN git clone --depth 1 --branch v2.2.0 https://github.com/thu-ml/SageAttention.
 # Keep only the GPU distribution so CUDAExecutionProvider cannot be shadowed by
 # the CPU wheel.
 # -----------------------------------------------------------------------------
-RUN python3 -m pip uninstall -y onnxruntime onnxruntime-gpu || true \
+RUN python3 -m pip uninstall -y onnxruntime onnxruntime-gpu \
     && python3 -m pip install --no-cache-dir \
         "onnxruntime-gpu==1.30.0"
+
+# InsightFace 2.2 declares the CPU distribution name, although the GPU wheel
+# exposes the same onnxruntime Python API. Repackage the exact upstream wheel
+# with only that dependency name corrected, so RECORD hashes are regenerated
+# and pip check remains strict. Do not install both ORT variants.
+RUN set -eu; \
+    mkdir -p /tmp/insightface-wheel/original /tmp/insightface-wheel/unpacked /tmp/insightface-wheel/patched; \
+    python3 -m pip download --no-deps --only-binary=:all: --dest /tmp/insightface-wheel/original "insightface==2.2"; \
+    python3 -m wheel unpack /tmp/insightface-wheel/original/insightface-2.2-*.whl --dest /tmp/insightface-wheel/unpacked; \
+    python3 -c 'import re; from pathlib import Path; p = Path("/tmp/insightface-wheel/unpacked/insightface-2.2/insightface-2.2.dist-info/METADATA"); s = p.read_text(); s, n = re.subn(r"(?im)^Requires-Dist: onnxruntime(?=[\s;(<=>!~]|$)", "Requires-Dist: onnxruntime-gpu", s); assert n == 1, f"Expected one InsightFace ORT dependency, found {n}"; p.write_text(s)'; \
+    python3 -m wheel pack /tmp/insightface-wheel/unpacked/insightface-2.2 --dest-dir /tmp/insightface-wheel/patched; \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall /tmp/insightface-wheel/patched/insightface-2.2-*.whl; \
+    rm -rf /tmp/insightface-wheel; \
+    python3 -m pip check
 
 # -----------------------------------------------------------------------------
 # llama-cpp-python built for CUDA 13 / SM86 (comfyui-llama-cpp imports llama_cpp)
@@ -339,11 +353,24 @@ import torchaudio
 import torchvision
 from pathlib import Path
 from comfyui_version import __version__ as comfyui_version
-import llama_cpp
 import sageattention
+import insightface
 
-assert llama_cpp.__version__ == "0.4.12", llama_cpp.__version__
-assert llama_cpp.llama_supports_gpu_offload(), "llama.cpp CUDA backend missing"
+assert version("llama-cpp-python") == "0.4.12", version("llama-cpp-python")
+# GitHub-hosted builders do not expose an NVIDIA device. Validate the
+# compiled CUDA library on disk here; check device discovery only on a GPU host.
+from importlib.metadata import distribution
+cuda_libs = [
+    distribution("llama-cpp-python").locate_file(path)
+    for path in distribution("llama-cpp-python").files or []
+    if "libggml-cuda.so" in path.name
+]
+assert any(path.is_file() for path in cuda_libs), "llama.cpp CUDA backend library missing"
+if torch.cuda.is_available():
+    import llama_cpp
+    assert llama_cpp.llama_supports_gpu_offload(), "llama.cpp CUDA backend missing"
+else:
+    print("llama.cpp CUDA library present; physical GPU offload test requires a GPU host")
 assert torch.version.cuda and torch.version.cuda.startswith("13.0"), torch.version.cuda
 
 commit_file = Path("/opt/comfyui-git-commit.txt")
